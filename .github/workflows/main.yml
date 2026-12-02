@@ -1,0 +1,119 @@
+name: Build Shifa2 Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shifa2-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Validate and build Shifa2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Detect Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$ANDROID_HOME"
+          find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager -print -quit | grep -q .
+          echo "Android SDK detected at $ANDROID_HOME"
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          missing=()
+          [[ -d "$ANDROID_HOME/platforms/android-35" ]] || missing+=("platforms;android-35")
+          [[ -d "$ANDROID_HOME/build-tools/35.0.0" ]] || missing+=("build-tools;35.0.0")
+          [[ -d "$ANDROID_HOME/platform-tools" ]] || missing+=("platform-tools")
+          if (( ${#missing[@]} )); then
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install "${missing[@]}"
+          else
+            echo "All required SDK packages are already installed."
+          fi
+
+      # Validation is deliberately embedded here. The build no longer depends on
+      # any separate validation script being present in the checked-out repository.
+      - name: Validate project, XML and JavaScript
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, xml.etree.ElementTree as ET
+          required = [
+              'settings.gradle', 'build.gradle', 'gradle.properties',
+              'app/build.gradle', 'app/src/main/AndroidManifest.xml',
+              'app/src/main/java/com/shifa2/app/MainActivity.java',
+              'app/src/main/res/values/styles.xml',
+              'app/src/main/assets/index.html'
+          ]
+          missing = [p for p in required if not Path(p).is_file()]
+          if missing:
+              raise SystemExit('Missing project files: ' + ', '.join(missing))
+          for p in ['app/src/main/AndroidManifest.xml', 'app/src/main/res/values/styles.xml']:
+              ET.parse(p)
+          html = Path('app/src/main/assets/index.html').read_text(encoding='utf-8')
+          if re.search(r'https?://', html):
+              raise SystemExit('Offline check failed: external HTTP(S) dependency found in app HTML')
+          scripts = re.findall(r'<script>(.*?)</script>', html, re.S)
+          if not scripts:
+              raise SystemExit('No inline JavaScript found')
+          Path('/tmp/shifa2-inline.js').write_text('\n'.join(scripts), encoding='utf-8')
+          ids = set(re.findall(r'\bid="([^"]+)"', html))
+          js = '\n'.join(scripts)
+          refs = set(re.findall(r"\$\('([^']+)'\)", js))
+          missing_ids = sorted(refs - ids)
+          if missing_ids:
+              raise SystemExit('Missing HTML IDs: ' + ', '.join(missing_ids))
+          print(f'Validation passed: {len(required)} required files, XML, offline HTML, {len(refs)} JS ID references.')
+          PY
+          node --check /tmp/shifa2-inline.js
+
+      - name: Build debug APK
+        run: gradle --no-daemon --stacktrace assembleDebug
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          file "$APK"
+          ls -lh "$APK"
+
+      - name: Upload Shifa2 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shifa2-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
